@@ -5,6 +5,7 @@ import { definePluginSettings } from "@api/Settings";
 import { Logger } from "@utils/Logger";
 import { relaunch } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
+import { findStore } from "@webpack";
 import { Alerts, FluxDispatcher, showToast } from "@webpack/common";
 
 const logger = new Logger("BambuRPC");
@@ -53,6 +54,11 @@ const settings = definePluginSettings({
     notifyOnFinish: {
         type: OptionType.BOOLEAN,
         description: "Show a Discord notification when a print finishes or fails",
+        default: true,
+    },
+    pauseForSpotify: {
+        type: OptionType.BOOLEAN,
+        description: "Hide the printer status while Spotify is playing, so Spotify shows above it (Discord ranks Listening lowest, so it can never outrank the printer status)",
         default: true,
     },
 });
@@ -302,6 +308,22 @@ function buildActivity(s: States, ams: AmsUnit[], idleIndex: number, finishAt: n
     return base;
 }
 
+// Discord ranks the Listening activity type lowest, so Spotify can never
+// sort above the printer's Watching status. The only way Spotify shows on
+// top is to not send the printer activity at all while it's playing.
+// SpotifyStore.getActivity() is null when nothing is playing.
+let spotifyStore: any = null;
+function isSpotifyPlaying(): boolean {
+    try {
+        spotifyStore ??= findStore("SpotifyStore");
+        if (!spotifyStore?.getActivity) return false;
+        if (!spotifyStore.getActivity()) return false;
+        return spotifyStore.shouldShowActivity ? !!spotifyStore.shouldShowActivity() : true;
+    } catch {
+        return false;
+    }
+}
+
 export default definePlugin({
     name: "BambuRPC",
     description: "Discord Rich Presence for a Bambu Lab printer, pulled live from Home Assistant.",
@@ -315,6 +337,8 @@ export default definePlugin({
     reconnectDelay: 5000,
     authFailed: false,
     rotateTimer: null as ReturnType<typeof setTimeout> | null,
+    spotifyTimer: null as ReturnType<typeof setInterval> | null,
+    spotifyPlaying: false,
     rotateAt: 0,
     idleIndex: 0,
     lastPrintWeight: undefined as number | undefined,
@@ -340,12 +364,25 @@ export default definePlugin({
         if (this.rotateTimer) clearTimeout(this.rotateTimer);
         this.rotateAt = Date.now() + IDLE_ROTATE_MS;
         this.scheduleRotate();
+        // Watch for Spotify starting/stopping so the status can get out of
+        // its way within seconds instead of waiting for the next HA event
+        // or 30s rotation tick.
+        if (this.spotifyTimer) clearInterval(this.spotifyTimer);
+        this.spotifyPlaying = isSpotifyPlaying();
+        this.spotifyTimer = setInterval(() => {
+            const playing = isSpotifyPlaying();
+            if (playing !== this.spotifyPlaying) {
+                this.spotifyPlaying = playing;
+                this.refresh();
+            }
+        }, 5000);
         this.ensureCspAndConnect();
     },
 
     stop() {
         this.started = false;
         if (this.rotateTimer) { clearTimeout(this.rotateTimer); this.rotateTimer = null; }
+        if (this.spotifyTimer) { clearInterval(this.spotifyTimer); this.spotifyTimer = null; }
         if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
         if (this.ws) { try { this.ws.close(); } catch { /* already closed */ } this.ws = null; }
         this.pushActivity("clear");
@@ -526,7 +563,12 @@ export default definePlugin({
             this.idleIndex++;
             this.rotateAt = Date.now() + IDLE_ROTATE_MS;
         }
-        this.pushActivity(buildActivity(short, amsUnits, this.idleIndex, finishAt, this.rotateAt));
+        const activity = buildActivity(short, amsUnits, this.idleIndex, finishAt, this.rotateAt);
+        // Spotify can never outrank the printer status (Listening is
+        // Discord's lowest activity priority), so hide the printer status
+        // while it's playing and let Spotify have the top slot.
+        const hideForSpotify = settings.store.pauseForSpotify && activity !== null && activity !== "clear" && isSpotifyPlaying();
+        this.pushActivity(hideForSpotify ? "clear" : activity);
         this.scheduleRotate();
     },
 
